@@ -1,0 +1,5 @@
+DRAFT — use only after verifying implemented features.
+Title: Arrow Escape: Tap & Solve
+Short description: Tap arrows, clear the board and solve relaxing offline logic puzzles.
+Full description:
+Tap, think and escape! Clear the board by tapping arrows whose exit paths are free. Plan your moves, solve increasingly challenging puzzles and earn stars. Explore classic puzzles, relax without a timer, and try daily challenges. Core gameplay works offline without registration. Optional advertisements and a premium upgrade require internet. Actual feature availability must match the tested release.
