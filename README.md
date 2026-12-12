@@ -1,3 +1,11 @@
+# V1.2 Colorful Musical Escape
+
+Candy Pop is the default. See UPDATE-V1.2.md for the current change list and upload steps. Historical instructions below may describe earlier features.
+
+## Version 1.2.0 - Musical Escape
+
+Marimba audio, independent sound and vibration switches, preview, and eight-move combos. Both workflows use the runner preinstalled SDK instead of the obsolete setup-android v3 action. Default version code 2, version name 1.2.0. See UPDATE-V1.2.md for upgrade steps. Android compilation and audio playback are not yet verified.
+
 # GitHub-ready edition
 
 **Start here:** [GITHUB-SETUP.md](GITHUB-SETUP.md) for cloud APK/AAB builds without Android Studio. The debug workflow runs on main pushes and pull requests; the signed commercial release workflow is manual and requires production environment secrets and AdMob variables.

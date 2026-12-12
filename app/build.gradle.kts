@@ -24,8 +24,8 @@ android {
         applicationId = "com.arrowescape.tapsolve"
         minSdk = 26
         targetSdk = 36
-        versionCode = providers.gradleProperty("releaseVersionCode").orElse("1").get().toInt()
-        versionName = providers.gradleProperty("releaseVersionName").orElse("1.0.0").get()
+        versionCode = providers.gradleProperty("releaseVersionCode").orElse("3").get().toInt()
+        versionName = providers.gradleProperty("releaseVersionName").orElse("1.2.0").get()
         manifestPlaceholders["admobAppId"] = providers.gradleProperty("ADMOB_APP_ID").orElse("ca-app-pub-3940256099942544~3347511713").get()
         buildConfigField("String", "INTERSTITIAL_ID", "\"${providers.gradleProperty("INTERSTITIAL_ID").orElse("ca-app-pub-3940256099942544/1033173712").get()}\"")
         buildConfigField("String", "REWARDED_ID", "\"${providers.gradleProperty("REWARDED_ID").orElse("ca-app-pub-3940256099942544/5224354917").get()}\"")

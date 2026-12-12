@@ -1,3 +1,4 @@
 PASS: 1000 unique deterministic levels, solver and replay; arrow count 4..102
 PASS: 10000 additional generator seeds
 PASS: blocked taps, undo, hint, completion, cyclic dependency rejection
+PASS: free themes, legacy ownership, purchases, invalid IDs, daily gift guards

@@ -1,0 +1,1 @@
+<resources><style name="ArrowStartup" parent="android:style/Theme.Material.Light.NoActionBar"><item name="android:windowBackground">#FFF1FA</item><item name="android:statusBarColor">#FFF1FA</item><item name="android:navigationBarColor">#FFF1FA</item><item name="android:windowLightStatusBar">true</item></style></resources>
