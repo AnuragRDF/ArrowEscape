@@ -41,7 +41,11 @@ android {
         manifestPlaceholders["admobAppId"] = "ca-app-pub-3940256099942544~3347511713"
         buildConfigField("String", "INTERSTITIAL_ID", "\"ca-app-pub-3940256099942544/1033173712\"")
         buildConfigField("String", "REWARDED_ID", "\"ca-app-pub-3940256099942544/5224354917\"")
-    }; release { if (signedRelease) signingConfig = signingConfigs.getByName("upload"); isMinifyEnabled = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") } }
+    }; release { if (signedRelease) signingConfig = signingConfigs.getByName("upload"); isMinifyEnabled = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") 
+    ndk {
+    debugSymbolLevel = "SYMBOL_TABLE"
+        }
+            } }
 }
 kotlin { jvmToolchain(17) }
 dependencies {
