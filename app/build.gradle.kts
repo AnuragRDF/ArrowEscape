@@ -6,7 +6,12 @@ val adKeys = listOf("ADMOB_APP_ID", "INTERSTITIAL_ID", "REWARDED_ID")
 if (requireSignedRelease) {
     require(signedRelease) { "Missing release signing environment variables" }
     require(file(signingInputs.getValue("ANDROID_KEYSTORE_PATH")!!).isFile) { "Release keystore not found" }
-    require(adKeys.all { key -> providers.gradleProperty(key).orNull?.let { it.startsWith("ca-app-pub-") && !it.contains("3940256099942544") } == true }) { "Supply real AdMob IDs for a signed commercial release" }
+    val ids = adKeys.associateWith { providers.gradleProperty(it).orNull.orEmpty() }
+    require(ids.getValue("ADMOB_APP_ID").matches(Regex("ca-app-pub-[0-9]{16}~[0-9]{10}"))) { "Invalid AdMob app ID" }
+    require(listOf("INTERSTITIAL_ID", "REWARDED_ID").all { ids.getValue(it).matches(Regex("ca-app-pub-[0-9]{16}/[0-9]{10}")) }) { "Invalid AdMob ad unit ID" }
+    require(ids.values.none { it.contains("3940256099942544") }) { "Demo IDs not allowed in commercial release" }
+    require(ids.getValue("INTERSTITIAL_ID") != ids.getValue("REWARDED_ID")) { "Ad units must be distinct" }
+    require(ids.values.map { it.substringBefore('~').substringBefore('/') }.distinct().size == 1) { "AdMob publisher IDs must match" }
 }
 android {
     buildToolsVersion = "35.0.0"
@@ -32,7 +37,11 @@ android {
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
-    buildTypes { debug { manifestPlaceholders["admobAppId"] = "ca-app-pub-3940256099942544~3347511713" }; release { if (signedRelease) signingConfig = signingConfigs.getByName("upload"); isMinifyEnabled = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") } }
+    buildTypes { debug {
+        manifestPlaceholders["admobAppId"] = "ca-app-pub-3940256099942544~3347511713"
+        buildConfigField("String", "INTERSTITIAL_ID", "\"ca-app-pub-3940256099942544/1033173712\"")
+        buildConfigField("String", "REWARDED_ID", "\"ca-app-pub-3940256099942544/5224354917\"")
+    }; release { if (signedRelease) signingConfig = signingConfigs.getByName("upload"); isMinifyEnabled = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") } }
 }
 kotlin { jvmToolchain(17) }
 dependencies {

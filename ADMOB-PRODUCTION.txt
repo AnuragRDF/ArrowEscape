@@ -1,0 +1,15 @@
+Create these as GitHub production environment variables (not secrets):
+ADMOB_APP_ID=ca-app-pub-5044310671149265~5803845530
+INTERSTITIAL_ID=ca-app-pub-5044310671149265/3955898043
+REWARDED_ID=ca-app-pub-5044310671149265/1972557523
+
+Package: com.arrowescape.tapsolve
+Version name: 1.2.0; version code: 3 (increase if already used).
+The existing AdMob integration uses the supplied IDs in signed release builds only.
+Debug builds use demo IDs. Configure Privacy & messaging in AdMob and test consent.
+Production workflow requires the four signing secrets documented in GITHUB-SETUP.md.
+Never commit private keys or passwords. Register test devices before testing live IDs.
+Upload signed AAB to internal testing; complete applicable Play declarations and testing.
+Publish the exact app-ads.txt entry provided by AdMob on your developer website.
+Link the public listing in AdMob and complete app verification and readiness review.
+No Android build or account changes were performed here.
