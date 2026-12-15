@@ -26,6 +26,21 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
+      - name: Freeze decorative motion for screenshot build only
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('app/src/main/java/com/arrowescape/tapsolve/ColorfulTheme.kt')
+          text = p.read_text()
+          old = 'val transition=rememberInfiniteTransition(label="decorations")'
+          if old not in text:
+              raise SystemExit('Home animation source changed; inspect ColorfulTheme.kt before capturing.')
+          # Freeze the existing decorative animation at its normal initial frame.
+          text = text.replace('if(!enabled)return 0f', 'if(!enabled || BuildConfig.DEBUG)return 0f', 1)
+          if 'if(!enabled || BuildConfig.DEBUG)return 0f' not in text:
+              raise SystemExit('Could not freeze screenshot animation')
+          p.write_text(text)
+          PY
       - name: Build debug APK (Google test ad IDs)
         run: gradle --no-daemon :app:assembleDebug
       - name: Enable emulator hardware acceleration
@@ -97,13 +112,18 @@ jobs:
           def shell(*args): return adb('shell', *args).strip()
           
           def dump():
-              shell('uiautomator', 'dump', '/sdcard/arrow-ui.xml')
+              shell('rm', '-f', '/sdcard/arrow-ui.xml')
+              result = subprocess.run(['adb','shell','uiautomator','dump','--compressed','/sdcard/arrow-ui.xml'], capture_output=True, text=True, timeout=35)
+              with (DIAG / 'ui-dump-attempts.txt').open('a') as f:
+                  f.write(result.stdout + result.stderr + '\n')
+              if result.returncode or 'ERROR' in result.stdout + result.stderr:
+                  raise RuntimeError('UI dump failed: '+result.stdout+result.stderr)
               raw = shell('cat', '/sdcard/arrow-ui.xml')
               (DIAG / 'last-ui.xml').write_text(raw)
               return ET.fromstring(raw)
           
           def wait_node(pattern, tap=False, scroll=False):
-              for i in range(12):
+              for i in range(18):
                   try:
                       root = dump()
                       for n in root.iter('node'):
@@ -115,12 +135,14 @@ jobs:
                               shell('input','tap',str((b[0]+b[2])//2),str((b[1]+b[3])//2))
                               time.sleep(2)
                           return
-                  except (subprocess.SubprocessError, ET.ParseError): pass
+                  except (subprocess.SubprocessError, ET.ParseError, RuntimeError) as exc:
+                      print(f'UI attempt {i+1}: {exc}', flush=True)
                   if scroll and i in (2,5):
                       w,h = current_size()
                       shell('input','swipe',str(w//2),str(int(h*.82)),str(w//2),str(int(h*.32)),'450')
                   time.sleep(2)
-              raise RuntimeError('Could not locate app UI: '+pattern)
+              print('Foreground activity:', shell('dumpsys','activity','activities')[-6000:], flush=True)
+              raise RuntimeError('Could not locate app UI: '+pattern+'; inspect diagnostics artifact')
           
           def current_size():
               sizes = re.findall(r'(\d+)x(\d+)', shell('wm','size'))
@@ -128,7 +150,10 @@ jobs:
           
           def start_home():
               shell('am','force-stop',PKG)
-              shell('am','start','-W','-n',PKG+'/.MainActivity')
+              result = shell('am','start','-W','-n',PKG+'/.MainActivity')
+              print(result, flush=True)
+              if 'Error' in result or 'Exception' in result: raise RuntimeError(result)
+              time.sleep(5)
               wait_node(r'\bPLAY\b')
           
           def set_size(w,h):
@@ -166,6 +191,8 @@ jobs:
           
           try:
               adb('install','-r','app/build/outputs/apk/debug/app-debug.apk')
+              shell('input','keyevent','KEYCODE_WAKEUP')
+              shell('wm','dismiss-keyguard')
               shell('input','keyevent','82')
               # Offline rendering: no live/test ad overlays or remote consent dialogs.
               shell('svc','wifi','disable'); shell('svc','data','disable')
@@ -185,9 +212,12 @@ jobs:
                   start_home(); wait_node(r'\bThemes\b',tap=True,scroll=True); capture('04_phone_themes',1080,1920,r'Color your escape')
           finally:
               try:
-                  (DIAG/'logcat.txt').write_text(adb('logcat','-d','-t','1500'))
+                  (DIAG/'logcat.txt').write_text(adb('logcat','-d','-t','2500'))
+              except Exception as exc: print(exc, flush=True)
+              try:
                   (DIAG/'last-screen.png').write_bytes(adb('exec-out','screencap','-p',binary=True))
-              except Exception: pass
+                  (DIAG/'activity.txt').write_text(shell('dumpsys','activity','activities'))
+              except Exception as exc: print(exc, flush=True)
           PY
       - name: Launch emulator and capture screenshots
         uses: reactivecircus/android-emulator-runner@v2
@@ -210,6 +240,14 @@ jobs:
           path: screenshots/${{ matrix.mode }}/*.png
           if-no-files-found: error
           retention-days: 14
+      - name: Upload partial captures for inspection
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArrowEscape-${{ matrix.mode }}-partial-review-only
+          path: screenshots/${{ matrix.mode }}/*.png
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
