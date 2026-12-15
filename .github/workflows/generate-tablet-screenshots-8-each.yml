@@ -1,0 +1,230 @@
+name: Generate Arrow Escape tablet screenshots
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [tablet-7, tablet-10]
+    env:
+      CAPTURE_MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Use preinstalled Android SDK
+        run: echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+      - name: Install Android build tools
+        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Prepare screenshot-only debug navigation
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('app/src/main/java/com/arrowescape/tapsolve/MainActivity.kt')
+          s = p.read_text()
+          old = 'setContent{LaunchedEffect(model.loaded){if(model.loaded){ads.start();billing.connect()}};EscapeApp(model,ads,billing)}'
+          new = 'val captureRoute = if (BuildConfig.DEBUG) intent.getStringExtra("arrow_capture_route")?.takeIf { it in setOf("home", "game", "levels", "themes", "dark_game", "relax", "stats", "settings") } else null\n val captureToken = intent.getStringExtra("arrow_capture_token").orEmpty()\n setContent {\n     LaunchedEffect(model.loaded) {\n         if (model.loaded) {\n             if (captureRoute == null) { ads.start(); billing.connect() }\n             else if (captureRoute == "game") { model.selectTheme(0); model.start("Classic") }\n             else if (captureRoute == "dark_game") { model.selectTheme(3); model.start("Classic") }\n             else if (captureRoute == "relax") { model.selectTheme(0); model.start("Relax") }\n             else { model.selectTheme(0); model.screen = captureRoute }\n         }\n     }\n     EscapeApp(model, ads, billing)\n }'
+          if s.count(old) != 1:
+              raise SystemExit('MainActivity startup differs from V1.2. Refusing unsafe patch.')
+          p.write_text(s.replace(old, new, 1))
+          print('Screenshot-only route installed in temporary checkout')
+          PY
+      - name: Build debug APK (Google test ad IDs)
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Enable emulator hardware acceleration
+        shell: bash
+        run: |
+          set -euxo pipefail
+          echo 'Runner KVM diagnostics'
+          uname -a
+          id
+          grep -m1 -E 'vmx|svm' /proc/cpuinfo || true
+          if [ ! -c /dev/kvm ]; then
+            sudo modprobe kvm || true
+            if grep -qw vmx /proc/cpuinfo; then
+              sudo modprobe kvm_intel || true
+            elif grep -qw svm /proc/cpuinfo; then
+              sudo modprobe kvm_amd || true
+            fi
+          fi
+          if [ ! -c /dev/kvm ]; then
+            echo '::error::KVM device missing. Use a Linux runner with hardware virtualization enabled.'
+            exit 1
+          fi
+          sudo chmod 0666 /dev/kvm
+          ls -l /dev/kvm
+          python3 -c 'import os, fcntl; fd=os.open("/dev/kvm", os.O_RDWR); assert fcntl.ioctl(fd, 0xAE00, 0)==12; os.close(fd); print("KVM API verified")'
+          if [ -x "$ANDROID_HOME/emulator/emulator" ]; then
+            "$ANDROID_HOME/emulator/emulator" -accel-check
+          fi
+      - name: Install screenshot validator
+        run: python3 -m pip install pillow
+      - name: Select emulator hardware profile
+        id: profile
+        run: |
+          avdmanager list device > device-profiles.txt
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          text = Path('device-profiles.txt').read_text()
+          ids = re.findall(r'^\s*id:\s*\d+\s+or\s+"([^"]+)"', text, re.M)
+          mode = os.environ['CAPTURE_MODE']
+          preferred = '7in WSVGA (Tablet)' if mode == 'tablet-7' else '10.1in WXGA (Tablet)'
+          candidates = [x for x in ids if ('tablet' in x.lower() or 'nexus 7' in x.lower() or 'nexus 10' in x.lower()) and 'fold' not in x.lower()]
+          if mode == 'tablet-7':
+              candidates = [x for x in candidates if re.search(r'7in|7\.0|nexus[_ ]7|7-inch', x, re.I)]
+          else:
+              candidates = [x for x in candidates if re.search(r'10\.1|10in|nexus[_ ]10|pixel[_ ]tablet|10-inch', x, re.I)]
+          if not candidates:
+              raise SystemExit('No matching emulator profile. Inspect device-profiles.txt.')
+          chosen = next((x for x in candidates if x.lower() == preferred.lower()), candidates[0])
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('id=' + chosen + '\n')
+          print('Selected emulator profile:', chosen)
+          PY
+      - name: Prepare capture script
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/capture_arrow.py" <<'PY'
+          import os, re, subprocess, time, pathlib, uuid, io, traceback
+          from PIL import Image
+          PKG = 'com.arrowescape.tapsolve'
+          MODE = os.environ['CAPTURE_MODE']
+          OUT = pathlib.Path('screenshots') / MODE
+          DIAG = pathlib.Path('screenshot-diagnostics') / MODE
+          OUT.mkdir(parents=True, exist_ok=True)
+          DIAG.mkdir(parents=True, exist_ok=True)
+          
+          def adb(*args, binary=False):
+              return subprocess.check_output(['adb', *args], timeout=90, text=not binary)
+          
+          def shell(*args): return adb('shell', *args).strip()
+          
+          def foreground():
+              state = shell('dumpsys', 'activity', 'activities')
+              focus = shell('dumpsys', 'window')
+              lines = [x for x in (state+'\n'+focus).splitlines() if re.search(r'mResumedActivity|topResumedActivity|ResumedActivity|mCurrentFocus|mFocusedApp', x, re.I)]
+              return any(PKG + '/' in x for x in lines)
+          
+          def size(w,h):
+              shell('am','force-stop',PKG)
+              shell('settings','put','system','accelerometer_rotation','0')
+              shell('settings','put','system','user_rotation','0')
+              shell('wm','size',f'{w}x{h}')
+              shell('wm','density','280' if MODE=='tablet-7' else '240')
+              time.sleep(3)
+              actual = re.findall(r'(\d+)x(\d+)',shell('wm','size'))
+              if not actual or tuple(map(int,actual[-1])) != (w,h):
+                  raise RuntimeError('Display override did not take effect: '+str(actual))
+          
+          def launch(route):
+              shell('am','force-stop',PKG)
+              token = uuid.uuid4().hex
+              result = shell('am','start','-W','-n',PKG+'/.MainActivity','--es','arrow_capture_route',route,'--es','arrow_capture_token',token)
+              print(result,flush=True)
+              if 'Error' in result or 'Exception' in result or 'Status: timeout' in result:
+                  raise RuntimeError(result)
+              deadline = time.monotonic()+45
+              while time.monotonic()<deadline:
+                  if foreground():
+                      time.sleep(5)
+                      if foreground(): return
+                  time.sleep(2)
+              raise RuntimeError('App not in foreground: '+route)
+          
+          def validate(raw,w,h):
+              with Image.open(io.BytesIO(raw)) as im:
+                  im.load()
+                  if im.format!='PNG' or im.size!=(w,h) or not all(960<=v<=3840 for v in im.size):
+                      raise ValueError(f'Unexpected screenshot format/size: {im.format} {im.size}, expected {w}x{h}')
+                  if im.convert('RGB').getextrema()==((0,0),(0,0),(0,0)):
+                      raise ValueError('Black screenshot')
+                  if len(raw)>8_000_000 or im.mode!='RGB':
+                      buf=io.BytesIO(); im.convert('RGB').save(buf,format='PNG',optimize=True); raw=buf.getvalue()
+              if len(raw)>8_000_000: raise ValueError('PNG exceeds 8 MB after lossless optimization')
+              return raw
+          
+          def capture(name,w,h,route):
+              size(w,h); launch(route)
+              raw=adb('exec-out','screencap','-p',binary=True)
+              if not foreground(): raise RuntimeError('App lost foreground during capture')
+              raw=validate(raw,w,h)
+              p=OUT/(name+'.png'); p.write_bytes(raw)
+              print(f'Validated {p}: {w}x{h}, {len(raw)} bytes',flush=True)
+          
+          def diagnostics(prefix):
+              for name,fn in [('logcat.txt',lambda:adb('logcat','-d','-t','3500')),('activity.txt',lambda:shell('dumpsys','activity','activities')),('window.txt',lambda:shell('dumpsys','window','windows')),('display.txt',lambda:shell('dumpsys','display')),('device-state.txt',lambda:shell('dumpsys','device_state'))]:
+                  try: (DIAG/(prefix+name)).write_text(fn())
+                  except Exception as exc: print('Diagnostic:',exc,flush=True)
+              try: (DIAG/(prefix+'last-screen.png')).write_bytes(adb('exec-out','screencap','-p',binary=True))
+              except Exception as exc: print('Diagnostic:',exc,flush=True)
+          
+          def main():
+              errors=[]
+              def attempt(*args):
+                  try: capture(*args)
+                  except Exception as exc:
+                      errors.append(args[0]+': '+str(exc)); traceback.print_exc(); diagnostics(args[0]+'-')
+              try:
+                  adb('install','-r','app/build/outputs/apk/debug/app-debug.apk')
+                  shell('input','keyevent','KEYCODE_WAKEUP'); shell('wm','dismiss-keyguard'); shell('input','keyevent','82')
+                  shell('svc','wifi','disable'); shell('svc','data','disable')
+                  w,h = (1200,1920) if MODE=='tablet-7' else (1600,2560)
+                  for name,route in [('01_home','home'),('02_gameplay','game'),('03_levels','levels'),('04_themes','themes'),('05_midnight_gameplay','dark_game'),('06_relax','relax'),('07_statistics','stats'),('08_musical_settings','settings')]:
+                      attempt(name,w,h,route)
+                  if len(list(OUT.glob('*.png'))) != 8: errors.append('Expected exactly eight PNG captures')
+                  if errors: raise RuntimeError('\n'.join(errors))
+              finally: diagnostics('final-')
+          
+          if __name__=='__main__': main()
+          PY
+      - name: Launch emulator and capture screenshots
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: ${{ steps.profile.outputs.id }}
+          cores: 4
+          ram-size: 4096M
+          emulator-boot-timeout: 900
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: true
+          script: python3 "$RUNNER_TEMP/capture_arrow.py"
+      - name: Upload dimension-validated screenshots for visual review
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArrowEscape-${{ matrix.mode }}-screenshots-review
+          path: screenshots/${{ matrix.mode }}/*.png
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload partial captures for inspection
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArrowEscape-${{ matrix.mode }}-partial-review-only
+          path: screenshots/${{ matrix.mode }}/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArrowEscape-${{ matrix.mode }}-diagnostics
+          path: |
+            screenshot-diagnostics/
+            device-profiles.txt
+          if-no-files-found: warn
+          retention-days: 7
