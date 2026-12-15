@@ -6,7 +6,7 @@ permissions:
 jobs:
   capture:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -26,20 +26,19 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
-      - name: Freeze decorative motion for screenshot build only
+      - name: Prepare screenshot-only debug navigation
+        shell: bash
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          p = Path('app/src/main/java/com/arrowescape/tapsolve/ColorfulTheme.kt')
-          text = p.read_text()
-          old = 'val transition=rememberInfiniteTransition(label="decorations")'
-          if old not in text:
-              raise SystemExit('Home animation source changed; inspect ColorfulTheme.kt before capturing.')
-          # Freeze the existing decorative animation at its normal initial frame.
-          text = text.replace('if(!enabled)return 0f', 'if(!enabled || BuildConfig.DEBUG)return 0f', 1)
-          if 'if(!enabled || BuildConfig.DEBUG)return 0f' not in text:
-              raise SystemExit('Could not freeze screenshot animation')
-          p.write_text(text)
+          p = Path('app/src/main/java/com/arrowescape/tapsolve/MainActivity.kt')
+          s = p.read_text()
+          old = 'setContent{LaunchedEffect(model.loaded){if(model.loaded){ads.start();billing.connect()}};EscapeApp(model,ads,billing)}'
+          new = 'val captureRoute = if (BuildConfig.DEBUG) intent.getStringExtra("arrow_capture_route")?.takeIf { it in setOf("home", "game", "levels", "themes") } else null\n val captureToken = intent.getStringExtra("arrow_capture_token").orEmpty()\n setContent {\n     LaunchedEffect(model.loaded) {\n         if (model.loaded) {\n             if (captureRoute == null) { ads.start(); billing.connect() }\n             else if (captureRoute == "game") model.start("Classic")\n             else model.screen = captureRoute\n         }\n     }\n     EscapeApp(model, ads, billing)\n     LaunchedEffect(model.loaded, model.busy, model.screen) {\n         if (captureRoute != null && model.loaded && !model.busy && model.screen == captureRoute) {\n             kotlinx.coroutines.delay(1200)\n             android.util.Log.i("ArrowCapture", "READY:$captureToken:$captureRoute")\n         }\n     }\n }'
+          if s.count(old) != 1:
+              raise SystemExit('MainActivity startup differs from V1.2. Refusing unsafe patch.')
+          p.write_text(s.replace(old, new, 1))
+          print('Screenshot-only route installed in temporary checkout')
           PY
       - name: Build debug APK (Google test ad IDs)
         run: gradle --no-daemon :app:assembleDebug
@@ -94,16 +93,16 @@ jobs:
           print('Selected emulator profile:', chosen)
           PY
       - name: Prepare capture script
+        shell: bash
         run: |
           cat > "$RUNNER_TEMP/capture_arrow.py" <<'PY'
-          import os, re, subprocess, time, pathlib, xml.etree.ElementTree as ET
+          import os, re, subprocess, time, pathlib, uuid, io, traceback
           from PIL import Image
-          
           PKG = 'com.arrowescape.tapsolve'
           MODE = os.environ['CAPTURE_MODE']
           OUT = pathlib.Path('screenshots') / MODE
-          OUT.mkdir(parents=True, exist_ok=True)
           DIAG = pathlib.Path('screenshot-diagnostics') / MODE
+          OUT.mkdir(parents=True, exist_ok=True)
           DIAG.mkdir(parents=True, exist_ok=True)
           
           def adb(*args, binary=False):
@@ -111,113 +110,104 @@ jobs:
           
           def shell(*args): return adb('shell', *args).strip()
           
-          def dump():
-              shell('rm', '-f', '/sdcard/arrow-ui.xml')
-              result = subprocess.run(['adb','shell','uiautomator','dump','--compressed','/sdcard/arrow-ui.xml'], capture_output=True, text=True, timeout=35)
-              with (DIAG / 'ui-dump-attempts.txt').open('a') as f:
-                  f.write(result.stdout + result.stderr + '\n')
-              if result.returncode or 'ERROR' in result.stdout + result.stderr:
-                  raise RuntimeError('UI dump failed: '+result.stdout+result.stderr)
-              raw = shell('cat', '/sdcard/arrow-ui.xml')
-              (DIAG / 'last-ui.xml').write_text(raw)
-              return ET.fromstring(raw)
+          def foreground():
+              state = shell('dumpsys', 'activity', 'activities')
+              lines = [x for x in state.splitlines() if re.search(r'mResumedActivity|topResumedActivity|ResumedActivity', x, re.I)]
+              focus = shell('dumpsys', 'window', 'windows')
+              windows = [x for x in focus.splitlines() if 'mCurrentFocus=' in x]
+              return any(PKG + '/' in x for x in lines) and any(PKG + '/' in x for x in windows)
           
-          def wait_node(pattern, tap=False, scroll=False):
-              for i in range(18):
-                  try:
-                      root = dump()
-                      for n in root.iter('node'):
-                          text = n.get('text','') + ' ' + n.get('content-desc','')
-                          if n.get('package') != PKG or not re.search(pattern, text, re.I): continue
-                          if tap:
-                              b = list(map(int, re.findall(r'\d+', n.get('bounds',''))))
-                              if len(b)!=4 or b[2]<=b[0] or b[3]<=b[1]: continue
-                              shell('input','tap',str((b[0]+b[2])//2),str((b[1]+b[3])//2))
-                              time.sleep(2)
-                          return
-                  except (subprocess.SubprocessError, ET.ParseError, RuntimeError) as exc:
-                      print(f'UI attempt {i+1}: {exc}', flush=True)
-                  if scroll and i in (2,5):
-                      w,h = current_size()
-                      shell('input','swipe',str(w//2),str(int(h*.82)),str(w//2),str(int(h*.32)),'450')
-                  time.sleep(2)
-              print('Foreground activity:', shell('dumpsys','activity','activities')[-6000:], flush=True)
-              raise RuntimeError('Could not locate app UI: '+pattern+'; inspect diagnostics artifact')
-          
-          def current_size():
-              sizes = re.findall(r'(\d+)x(\d+)', shell('wm','size'))
-              return tuple(map(int,sizes[-1]))
-          
-          def start_home():
+          def size(w,h):
               shell('am','force-stop',PKG)
-              result = shell('am','start','-W','-n',PKG+'/.MainActivity')
-              print(result, flush=True)
-              if 'Error' in result or 'Exception' in result: raise RuntimeError(result)
-              time.sleep(5)
-              wait_node(r'\bPLAY\b')
-          
-          def set_size(w,h):
+              shell('settings','put','system','accelerometer_rotation','0')
+              shell('settings','put','system','user_rotation','0')
               shell('wm','size',f'{w}x{h}')
               shell('wm','density','320')
               time.sleep(3)
-              if current_size() != (w,h): raise RuntimeError('Display override did not take effect')
-              start_home()
+              actual = re.findall(r'(\d+)x(\d+)',shell('wm','size'))
+              if not actual or tuple(map(int,actual[-1])) != (w,h):
+                  raise RuntimeError('Display override did not take effect: '+str(actual))
           
-          def capture(name,w,h,pattern):
-              wait_node(pattern)
-              time.sleep(2)
-              p=OUT/(name+'.png')
-              p.write_bytes(adb('exec-out','screencap','-p',binary=True))
-              with Image.open(p) as im:
+          def launch(route):
+              shell('am','force-stop',PKG)
+              token = uuid.uuid4().hex
+              result = shell('am','start','-W','-n',PKG+'/.MainActivity','--es','arrow_capture_route',route,'--es','arrow_capture_token',token)
+              print(result,flush=True)
+              if 'Error' in result or 'Exception' in result or 'Status: timeout' in result:
+                  raise RuntimeError(result)
+              marker = 'READY:'+token+':'+route
+              deadline = time.monotonic()+120
+              while time.monotonic()<deadline:
+                  logs=adb('logcat','-d','-s','ArrowCapture:I','*:S')
+                  if marker in logs and foreground():
+                      time.sleep(1)
+                      if foreground(): return
+                  time.sleep(2)
+              raise RuntimeError('App never reported rendered '+route+' in foreground. See logcat and screen diagnostics.')
+          
+          def validate(raw,w,h):
+              with Image.open(io.BytesIO(raw)) as im:
                   im.load()
                   if im.format!='PNG' or im.size!=(w,h) or not all(960<=v<=3840 for v in im.size):
-                      raise RuntimeError(f'{p}: unexpected format or size {im.format} {im.size}')
-              if p.stat().st_size>8_000_000: raise RuntimeError(f'{p}: exceeds 8 MB')
-              print(f'Validated {p}: {w}x{h}, {p.stat().st_size} bytes',flush=True)
+                      raise ValueError(f'Unexpected screenshot format/size: {im.format} {im.size}, expected {w}x{h}')
+                  if im.convert('RGB').getextrema()==((0,0),(0,0),(0,0)):
+                      raise ValueError('Black screenshot')
+                  if len(raw)>8_000_000 or im.mode!='RGB':
+                      buf=io.BytesIO(); im.convert('RGB').save(buf,format='PNG',optimize=True); raw=buf.getvalue()
+              if len(raw)>8_000_000: raise ValueError('PNG exceeds 8 MB after lossless optimization')
+              return raw
           
-          def game(): wait_node(r'\bPLAY\b',tap=True); wait_node(r'arrows left')
+          def capture(name,w,h,route):
+              size(w,h); launch(route)
+              raw=adb('exec-out','screencap','-p',binary=True)
+              if not foreground(): raise RuntimeError('App lost foreground during capture')
+              raw=validate(raw,w,h)
+              p=OUT/(name+'.png'); p.write_bytes(raw)
+              print(f'Validated {p}: {w}x{h}, {len(raw)} bytes',flush=True)
           
           def posture(command):
+              shell('am','force-stop',PKG)
               shell('wm','size','reset'); shell('wm','density','reset')
               result=adb('emu',command)
-              if 'KO' in result: raise RuntimeError(result)
+              if 'KO' in result or 'error' in result.lower(): raise RuntimeError(result)
               time.sleep(5)
-              state=shell('dumpsys','device_state')
-              size=shell('wm','size')
-              (DIAG / (command+'-state.txt')).write_text(result+'\n'+size+'\n'+state)
-              # A changed physical display or reported current device state is required.
+              state=shell('dumpsys','device_state'); display=shell('wm','size')
+              (DIAG/(command+'-state.txt')).write_text(result+'\n'+display+'\n'+state)
               current=re.findall(r'(?im)^\s*(?:mCommittedState|mCurrentState|Current device state|Current state|Committed state)\s*[:=].*$',state)
-              return size, current
+              return display, current
           
-          try:
-              adb('install','-r','app/build/outputs/apk/debug/app-debug.apk')
-              shell('input','keyevent','KEYCODE_WAKEUP')
-              shell('wm','dismiss-keyguard')
-              shell('input','keyevent','82')
-              # Offline rendering: no live/test ad overlays or remote consent dialogs.
-              shell('svc','wifi','disable'); shell('svc','data','disable')
-              shell('settings','put','system','accelerometer_rotation','0')
-              shell('settings','put','system','user_rotation','0')
-              if MODE=='foldable':
-                  unfolded=posture('unfold')
-                  set_size(2160,2160); capture('01_unfolded_home',2160,2160,r'\bPLAY\b')
-                  set_size(2400,1800); game(); capture('02_unfolded_gameplay',2400,1800,r'arrows left')
-                  folded=posture('fold')
-                  if folded==unfolded: raise RuntimeError('Fold transition not verified; inspect posture diagnostics. Do not label resize-only captures as foldable.')
-                  set_size(1200,1920); game(); capture('03_folded_gameplay',1200,1920,r'arrows left')
-              else:
-                  set_size(1080,1920); capture('01_phone_home',1080,1920,r'\bPLAY\b')
-                  game(); capture('02_phone_gameplay',1080,1920,r'arrows left')
-                  start_home(); wait_node(r'\bLevels\b',tap=True,scroll=True); capture('03_phone_levels',1080,1920,r'Select level')
-                  start_home(); wait_node(r'\bThemes\b',tap=True,scroll=True); capture('04_phone_themes',1080,1920,r'Color your escape')
-          finally:
+          def diagnostics(prefix):
+              for name,fn in [('logcat.txt',lambda:adb('logcat','-d','-t','3500')),('activity.txt',lambda:shell('dumpsys','activity','activities')),('window.txt',lambda:shell('dumpsys','window','windows')),('display.txt',lambda:shell('dumpsys','display')),('device-state.txt',lambda:shell('dumpsys','device_state'))]:
+                  try: (DIAG/(prefix+name)).write_text(fn())
+                  except Exception as exc: print('Diagnostic:',exc,flush=True)
+              try: (DIAG/(prefix+'last-screen.png')).write_bytes(adb('exec-out','screencap','-p',binary=True))
+              except Exception as exc: print('Diagnostic:',exc,flush=True)
+          
+          def main():
+              errors=[]
+              def attempt(*args):
+                  try: capture(*args)
+                  except Exception as exc:
+                      errors.append(args[0]+': '+str(exc)); traceback.print_exc(); diagnostics(args[0]+'-')
               try:
-                  (DIAG/'logcat.txt').write_text(adb('logcat','-d','-t','2500'))
-              except Exception as exc: print(exc, flush=True)
-              try:
-                  (DIAG/'last-screen.png').write_bytes(adb('exec-out','screencap','-p',binary=True))
-                  (DIAG/'activity.txt').write_text(shell('dumpsys','activity','activities'))
-              except Exception as exc: print(exc, flush=True)
+                  adb('install','-r','app/build/outputs/apk/debug/app-debug.apk')
+                  shell('input','keyevent','KEYCODE_WAKEUP'); shell('wm','dismiss-keyguard'); shell('input','keyevent','82')
+                  shell('svc','wifi','disable'); shell('svc','data','disable')
+                  if MODE=='phone':
+                      for name,route in [('01_phone_home','home'),('02_phone_gameplay','game'),('03_phone_levels','levels'),('04_phone_themes','themes')]: attempt(name,1080,1920,route)
+                  else:
+                      # Verify both actual posture states BEFORE writing any foldable captures.
+                      unfolded=posture('unfold'); folded=posture('fold')
+                      if folded==unfolded: raise RuntimeError('Fold transition not verified; refusing to label resize-only screenshots as foldable')
+                      if posture('unfold')!=unfolded: raise RuntimeError('Unfold posture was not reproducible')
+                      attempt('01_unfolded_home',2160,2160,'home')
+                      attempt('02_unfolded_gameplay',2400,1800,'game')
+                      if posture('fold')!=folded: raise RuntimeError('Fold posture was not reproducible')
+                      attempt('03_folded_gameplay',1200,1920,'game')
+                  if errors: raise RuntimeError('\n'.join(errors))
+              finally: diagnostics('final-')
+          
+          if __name__=='__main__': main()
           PY
       - name: Launch emulator and capture screenshots
         uses: reactivecircus/android-emulator-runner@v2
