@@ -1,0 +1,96 @@
+name: Generate Google Play screenshots
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [phone, foldable]
+    env:
+      CAPTURE_MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Use preinstalled Android SDK
+        run: echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+      - name: Install Android build tools
+        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Build debug APK (Google test ad IDs)
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Enable emulator hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Install screenshot validator
+        run: python3 -m pip install pillow
+      - name: Select emulator hardware profile
+        id: profile
+        run: |
+          avdmanager list device > device-profiles.txt
+          if [ "$CAPTURE_MODE" = phone ]; then
+            echo 'id=pixel_6' >> "$GITHUB_OUTPUT"
+          else
+            python3 - <<'PY'
+            import os, re
+            text=open('device-profiles.txt').read()
+            ids=re.findall(r'^id:\s*\d+\s+or\s+"([^"]+)"',text,re.M)
+            candidates=[x for x in ids if 'fold' in x.lower() and 'roll' not in x.lower()]
+            if not candidates: raise SystemExit('No foldable profile available. Inspect device-profiles.txt.')
+            chosen=next((x for x in candidates if x.lower()=='pixel_fold'),candidates[0])
+            with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('id='+chosen+'\n')
+            print('Selected foldable profile:',chosen)
+            PY
+          fi
+      - name: Prepare capture script
+        run: |
+          cat > "$RUNNER_TEMP/capture_arrow.py" <<'PY'
+          import os, re, subprocess, time, pathlib, xml.etree.ElementTree as ET
+          from PIL import Image
+          
+          PKG = 'com.arrowescape.tapsolve'
+          MODE = os.environ['CAPTURE_MODE']
+          OUT = pathlib.Path('screenshots') / MODE
+          OUT.mkdir(parents=True, exist_ok=True)
+          DIAG = pathlib.Path('screenshot-diagnostics') / MODE
+          DIAG.mkdir(parents=True, exist_ok=True)
+          
+          def adb(*args, binary=False):
+              return subprocess.check_output(['adb', *args], timeout=90, text=not binary)
+          
+          def shell(*args): return adb('shell', *args).strip()
+          
+          def dump():
+              shell('uiautomator', 'dump', '/sdcard/arrow-ui.xml')
+              raw = shell('cat', '/sdcard/arrow-ui.xml')
+              (DIAG / 'last-ui.xml').write_text(raw)
+              return ET.fromstring(raw)
+          
+          def wait_node(pattern, tap=False, scroll=False):
+              for i in range(12):
+                  try:
+                      root = dump()
+                      for n in root.iter('node'):
+                          text = n.get('text','') + ' ' + n.get('content-desc','')
+                          if n.get('package') != PKG or not re.search(pattern, text, re.I): continue
+                          if tap:
+                              b = list(map(int, re.findall(r'\d+', n.get('bounds',''))))
+                              if len(b)!=4 or b[2]<=b[0] or b[3]<=b[1]: continue
+                              shell('input','tap',str((b[0]+b[2])//2),str((b[1]+b[3])//2))
+                              time.sleep(2)
+                          return
+                  except (subprocess.SubprocessError, ET.ParseError): pass
+                  if scroll and i in (2,5):
+                      w,h = current_size()
