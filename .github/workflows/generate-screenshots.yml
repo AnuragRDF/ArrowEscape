@@ -29,11 +29,31 @@ jobs:
       - name: Build debug APK (Google test ad IDs)
         run: gradle --no-daemon :app:assembleDebug
       - name: Enable emulator hardware acceleration
+        shell: bash
         run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          test -r /dev/kvm && test -w /dev/kvm
+          set -euxo pipefail
+          echo 'Runner KVM diagnostics'
+          uname -a
+          id
+          grep -m1 -E 'vmx|svm' /proc/cpuinfo || true
+          if [ ! -c /dev/kvm ]; then
+            sudo modprobe kvm || true
+            if grep -qw vmx /proc/cpuinfo; then
+              sudo modprobe kvm_intel || true
+            elif grep -qw svm /proc/cpuinfo; then
+              sudo modprobe kvm_amd || true
+            fi
+          fi
+          if [ ! -c /dev/kvm ]; then
+            echo '::error::KVM device missing. Use a Linux runner with hardware virtualization enabled.'
+            exit 1
+          fi
+          sudo chmod 0666 /dev/kvm
+          ls -l /dev/kvm
+          python3 -c 'import os, fcntl; fd=os.open("/dev/kvm", os.O_RDWR); assert fcntl.ioctl(fd, 0xAE00, 0)==12; os.close(fd); print("KVM API verified")'
+          if [ -x "$ANDROID_HOME/emulator/emulator" ]; then
+            "$ANDROID_HOME/emulator/emulator" -accel-check
+          fi
       - name: Install screenshot validator
         run: python3 -m pip install pillow
       - name: Select emulator hardware profile
@@ -94,3 +114,105 @@ jobs:
                   except (subprocess.SubprocessError, ET.ParseError): pass
                   if scroll and i in (2,5):
                       w,h = current_size()
+                      shell('input','swipe',str(w//2),str(int(h*.82)),str(w//2),str(int(h*.32)),'450')
+                  time.sleep(2)
+              raise RuntimeError('Could not locate app UI: '+pattern)
+          
+          def current_size():
+              sizes = re.findall(r'(\d+)x(\d+)', shell('wm','size'))
+              return tuple(map(int,sizes[-1]))
+          
+          def start_home():
+              shell('am','force-stop',PKG)
+              shell('am','start','-W','-n',PKG+'/.MainActivity')
+              wait_node(r'\bPLAY\b')
+          
+          def set_size(w,h):
+              shell('wm','size',f'{w}x{h}')
+              shell('wm','density','320')
+              time.sleep(3)
+              if current_size() != (w,h): raise RuntimeError('Display override did not take effect')
+              start_home()
+          
+          def capture(name,w,h,pattern):
+              wait_node(pattern)
+              time.sleep(2)
+              p=OUT/(name+'.png')
+              p.write_bytes(adb('exec-out','screencap','-p',binary=True))
+              with Image.open(p) as im:
+                  im.load()
+                  if im.format!='PNG' or im.size!=(w,h) or not all(960<=v<=3840 for v in im.size):
+                      raise RuntimeError(f'{p}: unexpected format or size {im.format} {im.size}')
+              if p.stat().st_size>8_000_000: raise RuntimeError(f'{p}: exceeds 8 MB')
+              print(f'Validated {p}: {w}x{h}, {p.stat().st_size} bytes',flush=True)
+          
+          def game(): wait_node(r'\bPLAY\b',tap=True); wait_node(r'arrows left')
+          
+          def posture(command):
+              shell('wm','size','reset'); shell('wm','density','reset')
+              result=adb('emu',command)
+              if 'KO' in result: raise RuntimeError(result)
+              time.sleep(5)
+              state=shell('dumpsys','device_state')
+              size=shell('wm','size')
+              (DIAG / (command+'-state.txt')).write_text(result+'\n'+size+'\n'+state)
+              # A changed physical display or reported current device state is required.
+              current=re.findall(r'(?im)^\s*(?:mCommittedState|mCurrentState|Current device state|Current state|Committed state)\s*[:=].*$',state)
+              return size, current
+          
+          try:
+              adb('install','-r','app/build/outputs/apk/debug/app-debug.apk')
+              shell('input','keyevent','82')
+              # Offline rendering: no live/test ad overlays or remote consent dialogs.
+              shell('svc','wifi','disable'); shell('svc','data','disable')
+              shell('settings','put','system','accelerometer_rotation','0')
+              shell('settings','put','system','user_rotation','0')
+              if MODE=='foldable':
+                  unfolded=posture('unfold')
+                  set_size(2160,2160); capture('01_unfolded_home',2160,2160,r'\bPLAY\b')
+                  set_size(2400,1800); game(); capture('02_unfolded_gameplay',2400,1800,r'arrows left')
+                  folded=posture('fold')
+                  if folded==unfolded: raise RuntimeError('Fold transition not verified; inspect posture diagnostics. Do not label resize-only captures as foldable.')
+                  set_size(1200,1920); game(); capture('03_folded_gameplay',1200,1920,r'arrows left')
+              else:
+                  set_size(1080,1920); capture('01_phone_home',1080,1920,r'\bPLAY\b')
+                  game(); capture('02_phone_gameplay',1080,1920,r'arrows left')
+                  start_home(); wait_node(r'\bLevels\b',tap=True,scroll=True); capture('03_phone_levels',1080,1920,r'Select level')
+                  start_home(); wait_node(r'\bThemes\b',tap=True,scroll=True); capture('04_phone_themes',1080,1920,r'Color your escape')
+          finally:
+              try:
+                  (DIAG/'logcat.txt').write_text(adb('logcat','-d','-t','1500'))
+                  (DIAG/'last-screen.png').write_bytes(adb('exec-out','screencap','-p',binary=True))
+              except Exception: pass
+          PY
+      - name: Launch emulator and capture screenshots
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: ${{ steps.profile.outputs.id }}
+          cores: 4
+          ram-size: 4096M
+          emulator-boot-timeout: 900
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: true
+          script: python3 "$RUNNER_TEMP/capture_arrow.py"
+      - name: Upload validated screenshots
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArrowEscape-${{ matrix.mode }}-screenshots
+          path: screenshots/${{ matrix.mode }}/*.png
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArrowEscape-${{ matrix.mode }}-diagnostics
+          path: |
+            screenshot-diagnostics/
+            device-profiles.txt
+          if-no-files-found: warn
+          retention-days: 7
