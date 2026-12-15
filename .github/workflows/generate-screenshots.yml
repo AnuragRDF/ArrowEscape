@@ -60,20 +60,24 @@ jobs:
         id: profile
         run: |
           avdmanager list device > device-profiles.txt
-          if [ "$CAPTURE_MODE" = phone ]; then
-            echo 'id=pixel_6' >> "$GITHUB_OUTPUT"
-          else
-            python3 - <<'PY'
-            import os, re
-            text=open('device-profiles.txt').read()
-            ids=re.findall(r'^id:\s*\d+\s+or\s+"([^"]+)"',text,re.M)
-            candidates=[x for x in ids if 'fold' in x.lower() and 'roll' not in x.lower()]
-            if not candidates: raise SystemExit('No foldable profile available. Inspect device-profiles.txt.')
-            chosen=next((x for x in candidates if x.lower()=='pixel_fold'),candidates[0])
-            with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('id='+chosen+'\n')
-            print('Selected foldable profile:',chosen)
-            PY
-          fi
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          text = Path('device-profiles.txt').read_text()
+          ids = re.findall(r'^\s*id:\s*\d+\s+or\s+"([^"]+)"', text, re.M)
+          if os.environ['CAPTURE_MODE'] == 'phone':
+              candidates = [x for x in ids if x.lower().startswith('pixel') and 'fold' not in x.lower() and 'tablet' not in x.lower()]
+              preferred = 'pixel_6'
+          else:
+              candidates = [x for x in ids if 'fold' in x.lower() and 'roll' not in x.lower()]
+              preferred = 'pixel_fold'
+          if not candidates:
+              raise SystemExit('No matching emulator profile. Inspect device-profiles.txt.')
+          chosen = next((x for x in candidates if x.lower() == preferred), candidates[0])
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('id=' + chosen + '\n')
+          print('Selected emulator profile:', chosen)
+          PY
       - name: Prepare capture script
         run: |
           cat > "$RUNNER_TEMP/capture_arrow.py" <<'PY'
